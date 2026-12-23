@@ -18,6 +18,11 @@ logging.basicConfig(
 )
 
 from .client import wp_request, wp_upload_media  # noqa: E402
+from .oidc_guard import (  # noqa: E402
+    allowed_client_ids,
+    check_introspection,
+    looks_like_non_access_token,
+)
 
 # ---------------------------------------------------------------------------
 # Tool-Definitionen
@@ -665,6 +670,12 @@ def _run_sse() -> None:
     oidc_client_secret = os.getenv("OIDC_CLIENT_SECRET", "")
     oauth_issuer = os.getenv("OAUTH_ISSUER", "")
     mcp_server_url = os.getenv("MCP_SERVER_URL", "")
+    # Tokens are only accepted when they were issued to one of these clients.
+    # Default: this server's own client. Without this check every active token
+    # of the issuer, whichever client it belongs to, would be let in.
+    oidc_allowed_clients = allowed_client_ids(
+        oidc_client_id, os.getenv("OIDC_ALLOWED_CLIENT_IDS", "")
+    )
 
     auth_configured = bool(mcp_api_key) or all(
         (oidc_introspection_url, oidc_client_id, oidc_client_secret)
@@ -695,17 +706,25 @@ def _run_sse() -> None:
 
         if oidc_introspection_url and oidc_client_id and oidc_client_secret:
             jwt_token = auth[7:]
+            if looks_like_non_access_token(jwt_token):
+                logging.warning("[auth] DENY: not an access token")
+                return False, "invalid_token"
             try:
                 async with _httpx.AsyncClient() as http:
                     resp = await http.post(
                         oidc_introspection_url,
-                        data={"token": jwt_token},
+                        data={"token": jwt_token, "token_type_hint": "access_token"},
                         auth=(oidc_client_id, oidc_client_secret),
                         timeout=5.0,
                     )
-                    active = resp.json().get("active", False)
-                    logging.info("Introspection: HTTP %s, active=%s", resp.status_code, active)
-                    return (True, None) if active else (False, "invalid_token")
+                    if resp.status_code != 200:
+                        logging.warning("[auth] DENY: introspection HTTP %s", resp.status_code)
+                        return False, "invalid_token"
+                    ok, why = check_introspection(resp.json(), oidc_allowed_clients)
+                    if ok:
+                        return True, None
+                    logging.warning("[auth] DENY: %s", why)
+                    return False, "invalid_token"
             except Exception as e:
                 logging.error("Introspection fehlgeschlagen: %s", e)
                 return False, "invalid_token"
@@ -758,6 +777,14 @@ def _run_sse() -> None:
             await server.run(streams[0], streams[1], server.create_initialization_options())
         return Response()
 
+    async def handle_messages(scope, receive, send):
+        """POSTs of a classic SSE session carry JSON-RPC calls: same check as every route."""
+        ok, reason = await _is_authorized(Request(scope, receive=receive))
+        if not ok:
+            await _unauthorized(reason)(scope, receive, send)
+            return
+        await sse.handle_post_message(scope, receive, send)
+
     class _AlreadySent(Response):
         def __init__(self) -> None:
             super().__init__(content=b"", status_code=200)
@@ -794,7 +821,7 @@ def _run_sse() -> None:
             Route("/mcp", endpoint=handle_streamable_http, methods=["POST"]),
             # Classic SSE (Claude Desktop / ältere Clients)
             Route("/sse", endpoint=handle_sse, methods=["GET"]),
-            Mount("/messages/", app=sse.handle_post_message),
+            Mount("/messages/", app=handle_messages),
         ],
         lifespan=lifespan,
     )
