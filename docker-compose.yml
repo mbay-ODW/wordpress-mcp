@@ -12,7 +12,7 @@ services:
       - MCP_TRANSPORT=sse
       - PORT=8000
       # Auth
-      - MCP_API_KEY=${MCP_API_KEY}
+      - MCP_API_KEY=${MCP_API_KEY:?MCP_API_KEY is not set}
       - OIDC_INTROSPECTION_URL=${OIDC_INTROSPECTION_URL:-https://authelia.${DOMAIN}/api/oidc/introspection}
       - OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-wordpress-mcp}
       - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET}

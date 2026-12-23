@@ -666,15 +666,28 @@ def _run_sse() -> None:
     oauth_issuer = os.getenv("OAUTH_ISSUER", "")
     mcp_server_url = os.getenv("MCP_SERVER_URL", "")
 
+    auth_configured = bool(mcp_api_key) or all(
+        (oidc_introspection_url, oidc_client_id, oidc_client_secret)
+    )
+    # Fail closed: without any credentials configured the server must not start.
+    # ALLOW_NO_AUTH=true is only for local development.
+    if not auth_configured:
+        if os.getenv("ALLOW_NO_AUTH", "").lower() not in ("1", "true", "yes"):
+            raise SystemExit(
+                "[auth] Neither MCP_API_KEY nor a complete OIDC triple configured - "
+                "refusing to start (set ALLOW_NO_AUTH=true for local dev only)."
+            )
+        logging.warning("[auth] ALLOW_NO_AUTH set - ALL requests pass unauthenticated.")
+
     async def _is_authorized(request: Request) -> tuple[bool, str | None]:
         logging.debug("Auth-Check: %s %s", request.method, request.url.path)
-        if not mcp_api_key:
+        if not auth_configured:
             return True, None
 
         auth = request.headers.get("Authorization", "")
         if not auth:
             return False, "no_header"
-        if auth == f"Bearer {mcp_api_key}":
+        if mcp_api_key and auth == f"Bearer {mcp_api_key}":
             logging.info("Auth OK: statischer Bearer Token")
             return True, None
         if not auth.startswith("Bearer "):
